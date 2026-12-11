@@ -11,10 +11,10 @@ use arrow_array::RecordBatch;
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array};
 use arrow_schema::{DataType, Field};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -179,11 +179,29 @@ impl TurboQuantizer {
 
     /// Validate the original query before routing it to IVF partitions.
     pub fn validate_query(&self, query: &dyn Array) -> Result<()> {
-        let query = query
+        self.codec
+            .validate_vector(Self::float32_query(query)?.values())
+    }
+
+    /// Prepare the lookup weights shared by all partition scans for one query.
+    ///
+    /// The caller must use the original Float32 query for partition routing and
+    /// exact refinement.
+    #[doc(hidden)]
+    pub fn prepare_query_key(&self, query: &dyn Array) -> Result<ArrayRef> {
+        let prepared = self.codec.prepare(Self::float32_query(query)?.values())?;
+        let weights = Float32Array::new(prepared.weights, None);
+        let width = weights.len() as i32;
+        Ok(Arc::new(FixedSizeListArray::try_new_from_values(
+            weights, width,
+        )?))
+    }
+
+    fn float32_query(query: &dyn Array) -> Result<&Float32Array> {
+        query
             .as_primitive_opt::<Float32Type>()
             .filter(|query| query.null_count() == 0)
-            .ok_or_else(|| Error::invalid_input("TurboQuant requires a non-null Float32 query"))?;
-        self.codec.validate_vector(query.values())
+            .ok_or_else(|| Error::invalid_input("TurboQuant requires a non-null Float32 query"))
     }
 
     /// Whether both quantizers use identical packed-code semantics.
@@ -365,7 +383,47 @@ impl Quantization for TurboQuantizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{FixedSizeListArray, Float32Array};
+    use crate::vector::storage::{DistCalculator, VectorStore};
+    use arrow_array::UInt64Array;
+    use lance_core::ROW_ID;
+
+    #[test]
+    fn turboquant_prepared_query_matches_raw_query() {
+        let query = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, -1.0, 2.0, -3.0]),
+            3,
+        )
+        .unwrap();
+        let quantizer = TurboQuantizer::build(
+            &vectors,
+            DistanceType::Dot,
+            &TurboQuantBuildParams::default(),
+        )
+        .unwrap();
+        let codes = quantizer.quantize(&vectors).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![0_u64, 1])) as ArrayRef,
+            ),
+            (TURBOQUANT_CODE_COLUMN, codes),
+        ])
+        .unwrap();
+        let storage = TurboQuantStorage::try_from_batch(
+            batch,
+            &quantizer.metadata(None),
+            DistanceType::Dot,
+            None,
+        )
+        .unwrap();
+
+        let prepared = quantizer.prepare_query_key(query.as_ref()).unwrap();
+        assert_eq!(
+            storage.dist_calculator(query, 0.0).distance_all(2),
+            storage.dist_calculator(prepared, 0.0).distance_all(2),
+        );
+    }
 
     #[test]
     fn turboquant_metadata_round_trip() {

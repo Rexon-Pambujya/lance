@@ -3636,6 +3636,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         )
     }
 
+    fn prepare_partition_query(
+        self: Arc<Self>,
+        query: &Query,
+    ) -> Result<Option<(Arc<dyn VectorIndex>, Query)>> {
+        let Some(Quantizer::TurboQuant(quantizer)) = self.storage.retained_quantizer() else {
+            return Ok(None);
+        };
+        let mut query = query.clone();
+        query.key = quantizer.prepare_query_key(query.key.as_ref())?;
+        Ok(Some((self, query)))
+    }
+
     fn find_partitions(&self, query: &Query) -> Result<(UInt32Array, Float32Array)> {
         if let Some(Quantizer::TurboQuant(quantizer)) = self.storage.retained_quantizer() {
             quantizer.validate_query(query.key.as_ref())?;

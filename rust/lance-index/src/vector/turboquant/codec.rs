@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use arrow_buffer::ScalarBuffer;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_linalg::distance::dot::dot_f32;
@@ -176,20 +177,31 @@ impl Codec {
 
     fn prepare_rotated(&self, rotated: &[f32]) -> PreparedQuery {
         let residual_scale = self.residual_scale();
-        let signs = self
-            .transform(&self.projection, rotated)
-            .into_iter()
-            .map(|value| value * residual_scale)
-            .collect();
-        let scalar = rotated
-            .iter()
-            .flat_map(|query_value| self.codebook.iter().map(move |value| query_value * value))
-            .collect();
+        let mut weights = self.transform(&self.projection, rotated);
+        for weight in &mut weights {
+            *weight *= residual_scale;
+        }
+        weights.extend(
+            rotated
+                .iter()
+                .flat_map(|query_value| self.codebook.iter().map(move |value| query_value * value)),
+        );
         PreparedQuery {
             num_bits: self.num_bits,
-            scalar,
-            signs,
+            dimension: self.dimension,
+            weights: weights.into(),
         }
+    }
+
+    pub(super) fn prepared_from_weights(
+        &self,
+        weights: &ScalarBuffer<f32>,
+    ) -> Option<PreparedQuery> {
+        (weights.len() == self.dimension * (1 + self.codebook.len())).then(|| PreparedQuery {
+            num_bits: self.num_bits,
+            dimension: self.dimension,
+            weights: weights.clone(),
+        })
     }
 
     fn transform(&self, matrix: &[f32], vector: &[f32]) -> Vec<f32> {
@@ -214,8 +226,8 @@ impl Codec {
 #[derive(Debug)]
 pub(super) struct PreparedQuery {
     num_bits: u8,
-    scalar: Vec<f32>,
-    signs: Vec<f32>,
+    dimension: usize,
+    pub(super) weights: ScalarBuffer<f32>,
 }
 
 impl PreparedQuery {
@@ -229,11 +241,8 @@ impl PreparedQuery {
         let levels = 1 << (bits - 1);
         let mut scalar_score = 0.0;
         let mut residual_score = 0.0;
-        for (coordinate, (lookup, sign_score)) in self
-            .scalar
-            .chunks_exact(levels)
-            .zip(&self.signs)
-            .enumerate()
+        let (signs, scalar) = self.weights.split_at(self.dimension);
+        for (coordinate, (lookup, sign_score)) in scalar.chunks_exact(levels).zip(signs).enumerate()
         {
             let code = read_code(&row[SCALE_BYTES..], coordinate * bits, bits);
             scalar_score += lookup[code & (levels - 1)];

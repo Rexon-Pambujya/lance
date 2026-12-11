@@ -3926,7 +3926,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             .as_ref()
                             .and_then(|cache| cache.lock().ok())
                             .and_then(|mut guard| guard.remove(&index_uuid));
-                        let raw_index = if let Some(index) = cached_index {
+                        let mut raw_index = if let Some(index) = cached_index {
                             index
                         } else {
                             let _open_timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
@@ -3999,6 +3999,13 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         let memory = memory
                             .filter(|_| raw_index.supports_prepared_partition_search())
                             .map(|memory| SegmentSearchMemory::new(memory, raw_index.as_ref()));
+                        if raw_index.index_type() == IndexType::IvfTurboQuant
+                            && let Some((prepared_index, partition_query)) =
+                                raw_index.clone().prepare_partition_query(&query)?
+                        {
+                            raw_index = prepared_index;
+                            query = partition_query;
+                        }
                         let early_search = Self::initial_search_with_rq_context(
                             raw_index.clone(),
                             query.clone(),

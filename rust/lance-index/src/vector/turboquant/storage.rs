@@ -235,10 +235,17 @@ impl VectorStore for TurboQuantStorage {
     }
 
     fn dist_calculator(&self, query: ArrayRef, _: f32) -> Self::DistanceCalculator<'_> {
-        let prepared = query
-            .as_primitive_opt::<Float32Type>()
-            .filter(|query| query.null_count() == 0)
-            .and_then(|query| self.codec.prepare(query.values()).ok());
+        let prepared = if let Some(weights) = query.as_fixed_size_list_opt() {
+            weights
+                .values()
+                .as_primitive_opt::<Float32Type>()
+                .and_then(|weights| self.codec.prepared_from_weights(weights.values()))
+        } else {
+            query
+                .as_primitive_opt::<Float32Type>()
+                .filter(|query| query.null_count() == 0)
+                .and_then(|query| self.codec.prepare(query.values()).ok())
+        };
         TurboQuantDistance {
             prepared,
             storage: self,
