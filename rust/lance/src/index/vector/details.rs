@@ -17,7 +17,9 @@ use lance_file::reader::FileReaderOptions;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
-use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
+use lance_index::pb::vector_index_details::{
+    Compression, FlatCompression, TurboQuantCompression, rabit_quantization,
+};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
@@ -32,6 +34,7 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
+use lance_index::vector::turboquant::TurboQuantBuildParams;
 
 use super::{StageParams, VectorIndexParams};
 use crate::dataset::Dataset;
@@ -75,6 +78,9 @@ enum CompressionDetailsJson {
         num_sub_vectors: u32,
     },
     Sq {
+        num_bits: u32,
+    },
+    TurboQuant {
         num_bits: u32,
     },
     Rq {
@@ -153,6 +159,11 @@ pub fn vector_index_details(
             }
             StageParams::RQ(rq) => {
                 compression = Some(Compression::Rq(rq.into()));
+            }
+            StageParams::TurboQuant(turboquant) => {
+                compression = Some(Compression::Turboquant(TurboQuantCompression {
+                    num_bits: u32::from(turboquant.num_bits),
+                }));
             }
         }
     }
@@ -236,7 +247,7 @@ pub fn apply_runtime_hints(hints: &HashMap<String, String>, params: &mut VectorI
                     sq.sample_rate = v;
                 }
             }
-            StageParams::RQ(_) => {}
+            StageParams::RQ(_) | StageParams::TurboQuant(_) => {}
         }
     }
 }
@@ -288,6 +299,16 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
                 ..Default::default()
             },
         ),
+        (None, Some(Compression::Turboquant(turboquant))) => {
+            VectorIndexParams::with_ivf_turboquant_params(
+                metric,
+                ivf,
+                TurboQuantBuildParams {
+                    num_bits: turboquant.num_bits.try_into().ok()?,
+                },
+            )
+        }
+        (Some(_), Some(Compression::Turboquant(_))) => return None,
         (hnsw, Some(Compression::Rq(rq))) => {
             let rotation_type =
                 match rabit_quantization::RotationType::try_from(rq.rotation_type).ok()? {
@@ -470,6 +491,7 @@ pub(in crate::index) fn decoded_vector_index_type(d: &VectorIndexDetails) -> Str
         Some(Compression::Pq(_)) => index_type.push_str("PQ"),
         Some(Compression::Sq(_)) => index_type.push_str("SQ"),
         Some(Compression::Rq(_)) => index_type.push_str("RQ"),
+        Some(Compression::Turboquant(_)) => index_type.push_str("TURBOQUANT"),
     }
     index_type
 }
@@ -494,7 +516,9 @@ pub fn vector_index_distance_scales<'a>(
             | IndexType::IvfSq
             | IndexType::IvfHnswPq
             | IndexType::IvfHnswSq => return (2.0, 0.5),
-            IndexType::IvfFlat | IndexType::IvfHnswFlat => has_flat = true,
+            IndexType::IvfFlat | IndexType::IvfHnswFlat | IndexType::IvfTurboQuant => {
+                has_flat = true
+            }
             _ => {}
         }
     }
@@ -561,6 +585,9 @@ fn vector_details_json(d: VectorIndexDetails) -> VectorDetailsJson {
         }),
         Compression::Sq(sq) => Some(CompressionDetailsJson::Sq {
             num_bits: sq.num_bits,
+        }),
+        Compression::Turboquant(turboquant) => Some(CompressionDetailsJson::TurboQuant {
+            num_bits: turboquant.num_bits,
         }),
         Compression::Rq(rq) => {
             let rotation_type = match rabit_quantization::RotationType::try_from(rq.rotation_type) {
@@ -670,6 +697,7 @@ async fn convert_v3_metadata_to_details(
     use lance_index::vector::shared::partition_merger::SupportedIvfIndexType;
     use lance_index::vector::sq::storage::ScalarQuantizationMetadata;
     use lance_index::vector::storage::STORAGE_METADATA_KEY;
+    use lance_index::vector::turboquant::TurboQuantMetadata;
 
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
     let main_reader = open_lance_file(dataset, &index_file).await?;
@@ -699,7 +727,10 @@ async fn convert_v3_metadata_to_details(
         .as_ref()
         .and_then(|m| SupportedIvfIndexType::from_index_type_str(&m.index_type))
         .unwrap_or(SupportedIvfIndexType::IvfFlat);
-    let (has_hnsw, compression_kind) = match supported_type {
+    let is_turboquant = idx_meta
+        .as_ref()
+        .is_some_and(|m| m.index_type == "IVF_TURBOQUANT");
+    let (has_hnsw, mut compression_kind) = match supported_type {
         SupportedIvfIndexType::IvfFlat => (false, CompressionKind::Flat),
         SupportedIvfIndexType::IvfPq => (false, CompressionKind::Pq),
         SupportedIvfIndexType::IvfSq => (false, CompressionKind::Sq),
@@ -709,6 +740,10 @@ async fn convert_v3_metadata_to_details(
         SupportedIvfIndexType::IvfHnswSq => (true, CompressionKind::Sq),
         SupportedIvfIndexType::IvfHnswRq => (true, CompressionKind::Rq),
     };
+
+    if is_turboquant {
+        compression_kind = CompressionKind::TurboQuant;
+    }
 
     let hnsw_index_config = if has_hnsw {
         // HNSW partition metadata is stored as a JSON array of JSON-encoded
@@ -736,7 +771,10 @@ async fn convert_v3_metadata_to_details(
     // the first).
     let compression = match compression_kind {
         CompressionKind::Flat => Some(Compression::Flat(FlatCompression {})),
-        CompressionKind::Pq | CompressionKind::Sq | CompressionKind::Rq => {
+        CompressionKind::Pq
+        | CompressionKind::Sq
+        | CompressionKind::Rq
+        | CompressionKind::TurboQuant => {
             let aux_file = file_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
             let aux_reader = open_lance_file(dataset, &aux_file).await?;
             let raw = aux_reader
@@ -781,6 +819,12 @@ async fn convert_v3_metadata_to_details(
                         rotation_type: rotation_type.into(),
                     }))
                 }
+                CompressionKind::TurboQuant => {
+                    let metadata: TurboQuantMetadata = serde_json::from_str(first)?;
+                    Some(Compression::Turboquant(TurboQuantCompression {
+                        num_bits: u32::from(metadata.num_bits()),
+                    }))
+                }
                 CompressionKind::Flat => unreachable!(),
             }
         }
@@ -797,6 +841,7 @@ async fn convert_v3_metadata_to_details(
 }
 
 enum CompressionKind {
+    TurboQuant,
     Flat,
     Pq,
     Sq,

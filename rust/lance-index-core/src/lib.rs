@@ -102,6 +102,8 @@ pub enum IndexType {
     IvfHnswFlat = 106,
     IvfRq = 107,
     IvfHnswRq = 108,
+    /// IVF with TurboQuant inner-product codes.
+    IvfTurboQuant = 109,
 }
 
 impl std::fmt::Display for IndexType {
@@ -127,6 +129,7 @@ impl std::fmt::Display for IndexType {
             Self::IvfHnswFlat => write!(f, "IVF_HNSW_FLAT"),
             Self::IvfRq => write!(f, "IVF_RQ"),
             Self::IvfHnswRq => write!(f, "IVF_HNSW_RQ"),
+            Self::IvfTurboQuant => write!(f, "IVF_TURBOQUANT"),
         }
     }
 }
@@ -158,6 +161,7 @@ impl TryFrom<i32> for IndexType {
             v if v == Self::IvfHnswFlat as i32 => Ok(Self::IvfHnswFlat),
             v if v == Self::IvfRq as i32 => Ok(Self::IvfRq),
             v if v == Self::IvfHnswRq as i32 => Ok(Self::IvfHnswRq),
+            v if v == Self::IvfTurboQuant as i32 => Ok(Self::IvfTurboQuant),
             _ => Err(Error::invalid_input_source(
                 format!("the input value {} is not a valid IndexType", value).into(),
             )),
@@ -189,6 +193,7 @@ impl TryFrom<&str> for IndexType {
             "IVF_HNSW_SQ" => Ok(Self::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(Self::IvfHnswPq),
             "IVF_HNSW_RQ" => Ok(Self::IvfHnswRq),
+            "IVF_TURBOQUANT" => Ok(Self::IvfTurboQuant),
             "FragmentReuse" => Ok(Self::FragmentReuse),
             "MemWal" => Ok(Self::MemWal),
             _ => Err(Error::invalid_input(format!(
@@ -229,6 +234,7 @@ impl IndexType {
                 | Self::IvfSq
                 | Self::IvfRq
                 | Self::IvfHnswRq
+                | Self::IvfTurboQuant
         )
     }
 
@@ -274,6 +280,7 @@ impl IndexType {
             // Released readers accept vector versions up to 2 and cannot tell
             // subtypes apart, so 3 makes them skip IVF_HNSW_RQ.
             Self::IvfHnswRq => 3,
+            Self::IvfTurboQuant => 4,
         }
     }
 
@@ -288,6 +295,7 @@ impl IndexType {
             Self::Vector => 8192,
             Self::IvfFlat => 4096,
             Self::IvfSq => 8192,
+            Self::IvfTurboQuant => 8192,
             Self::IvfPq => 8192,
             Self::IvfRq => 4096,
             Self::IvfHnswFlat => 1 << 20,
@@ -310,6 +318,7 @@ impl IndexType {
             Self::IvfHnswFlat,
             Self::IvfRq,
             Self::IvfHnswRq,
+            Self::IvfTurboQuant,
         ]
         .into_iter()
         .map(|index_type| index_type.version() as u32)
@@ -340,7 +349,8 @@ impl IndexType {
             | Self::IvfHnswPq
             | Self::IvfHnswFlat
             | Self::IvfRq
-            | Self::IvfHnswRq => url.ends_with("VectorIndexDetails"),
+            | Self::IvfHnswRq
+            | Self::IvfTurboQuant => url.ends_with("VectorIndexDetails"),
         }
     }
 }

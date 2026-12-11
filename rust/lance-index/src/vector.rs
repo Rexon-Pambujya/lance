@@ -46,6 +46,7 @@ pub mod shared;
 pub mod sq;
 pub mod storage;
 pub mod transform;
+pub mod turboquant;
 pub mod utils;
 pub mod v3;
 pub mod warp;

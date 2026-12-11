@@ -87,6 +87,7 @@ use lance_index::vector::pq::storage::{
 };
 use lance_index::vector::quantizer::{QuantizationType, QuantizerMetadata as _};
 use lance_index::vector::storage::{STORAGE_METADATA_KEY, VectorStore};
+use lance_index::vector::turboquant::TurboQuantizer;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
@@ -537,6 +538,7 @@ fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
         Quantizer::Product(quantizer) => quantizer.dimension,
         Quantizer::Scalar(quantizer) => quantizer.metadata(None).dim,
         Quantizer::Rabit(quantizer) => quantizer.metadata(None).rotated_dim(),
+        Quantizer::TurboQuant(quantizer) => quantizer.dimension(),
     }
 }
 
@@ -745,6 +747,7 @@ fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
         (Quantizer::Scalar(left), Quantizer::Scalar(right)) => {
             left.metadata(None) == right.metadata(None)
         }
+        (Quantizer::TurboQuant(left), Quantizer::TurboQuant(right)) => left.same_model(right),
         (Quantizer::Rabit(left), Quantizer::Rabit(right)) => {
             let left = left.metadata(None);
             let right = right.metadata(None);
@@ -1092,6 +1095,25 @@ pub(crate) async fn optimize_vector_indices_v2(
             )
             .await?
         }
+        // IVF_TURBOQUANT
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => {
+            optimize_partitions::<FlatIndex, TurboQuantizer>(
+                dataset,
+                vector_column,
+                index_dir,
+                distance_type,
+                shuffler,
+                (),
+                frag_reuse_index,
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
+            .await?
+        }
         (SubIndexType::Flat, QuantizationType::Rabit) => {
             optimize_partitions::<FlatIndex, RabitQuantizer>(
                 dataset,
@@ -1168,6 +1190,9 @@ pub(crate) async fn optimize_vector_indices_v2(
             .await?
         }
         // IVF_HNSW_SQ
+        (SubIndexType::Hnsw, QuantizationType::TurboQuant) => {
+            return Err(Error::not_supported("IVF_TURBOQUANT does not support HNSW"));
+        }
         (SubIndexType::Hnsw, QuantizationType::Scalar) => {
             optimize_partitions::<HNSW, ScalarQuantizer>(
                 dataset,
@@ -2419,6 +2444,16 @@ pub(crate) async fn remap_index_file_v3(
             )
             .await
         }
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => {
+            remap_boxed(
+                IvfIndexBuilder::<FlatIndex, TurboQuantizer>::new_remapper(
+                    dataset, column, index_dir, index,
+                )?,
+                mapping,
+                owned_fragments,
+            )
+            .await
+        }
         (SubIndexType::Flat, QuantizationType::FlatBin) => {
             remap_boxed(
                 IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_remapper(
@@ -2470,6 +2505,9 @@ pub(crate) async fn remap_index_file_v3(
             .await
         }
 
+        (SubIndexType::Hnsw, QuantizationType::TurboQuant) => {
+            Err(Error::not_supported("IVF_TURBOQUANT does not support HNSW"))
+        }
         (SubIndexType::Hnsw, QuantizationType::Scalar) => {
             remap_boxed(
                 IvfIndexBuilder::<HNSW, ScalarQuantizer>::new_remapper(

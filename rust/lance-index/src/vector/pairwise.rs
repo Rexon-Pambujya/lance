@@ -150,6 +150,11 @@ impl PairwiseScorer {
                 Self::Flat(FlatPairScorer::new(quantizer.column(), source, metric)?)
             }
             Quantizer::Product(pq) => Self::Product(PQPairScorer::new(pq, &centroid, metric)?),
+            Quantizer::TurboQuant(_) => {
+                return Err(Error::not_supported(
+                    "Pairwise scoring is unavailable for IVF_TURBOQUANT",
+                ));
+            }
             Quantizer::Scalar(sq) => Self::Scalar(SQPairScorer::new(sq, metric)?),
             Quantizer::Rabit(rq) => Self::Rabit(RQPairScorer::new(rq, centroid, metric)?),
         })

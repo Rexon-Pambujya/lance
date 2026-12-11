@@ -641,6 +641,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 IndexType::Vector
                 | IndexType::IvfPq
                 | IndexType::IvfSq
+                | IndexType::IvfTurboQuant
                 | IndexType::IvfFlat
                 | IndexType::IvfRq
                 | IndexType::IvfHnswFlat
@@ -1228,6 +1229,7 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
             IndexType::Vector
                 | IndexType::IvfPq
                 | IndexType::IvfSq
+                | IndexType::IvfTurboQuant
                 | IndexType::IvfFlat
                 | IndexType::IvfRq
                 | IndexType::IvfHnswFlat

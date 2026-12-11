@@ -138,9 +138,10 @@ mod tests {
     #[test]
     fn test_max_vector_version_tracks_highest_supported() {
         assert!(IndexType::IvfHnswRq.version() as u32 > IVF_RQ_INDEX_VERSION);
+        assert!(IndexType::IvfTurboQuant.version() > IndexType::IvfHnswRq.version());
         assert_eq!(
             IndexType::max_vector_version(),
-            IndexType::IvfHnswRq.version() as u32
+            IndexType::IvfTurboQuant.version() as u32
         );
     }
 
@@ -168,6 +169,7 @@ mod tests {
             IndexType::Vector,
             IndexType::IvfFlat,
             IndexType::IvfSq,
+            IndexType::IvfTurboQuant,
             IndexType::IvfPq,
             IndexType::IvfHnswSq,
             IndexType::IvfHnswPq,
@@ -216,6 +218,7 @@ mod tests {
             ("VECTOR", IndexType::Vector),
             ("IVF_FLAT", IndexType::IvfFlat),
             ("IVF_SQ", IndexType::IvfSq),
+            ("IVF_TURBOQUANT", IndexType::IvfTurboQuant),
             ("IVF_PQ", IndexType::IvfPq),
             ("IVF_RQ", IndexType::IvfRq),
             ("IVF_HNSW_FLAT", IndexType::IvfHnswFlat),

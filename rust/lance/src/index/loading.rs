@@ -39,6 +39,7 @@ use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::quantizer::Quantization;
 use lance_index::vector::sq::ScalarQuantizer;
 use lance_index::vector::storage::ResidentColumns;
+use lance_index::vector::turboquant::TurboQuantizer;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index,
@@ -1884,6 +1885,23 @@ impl Dataset {
 
                         "IVF_SQ" => {
                             let ivf = IVFIndex::<FlatIndex, ScalarQuantizer>::try_new_with_readers(
+                                object_store.clone(),
+                                index_dir,
+                                uuid.to_owned(),
+                                remapping,
+                                self.table_state.metadata_cache.as_ref(),
+                                index_cache,
+                                scheduler.clone(),
+                                index_reader,
+                                storage_reader,
+                                open_context,
+                            )
+                            .await?;
+                            Ok(wrap_ivf(ivf))
+                        }
+
+                        "IVF_TURBOQUANT" => {
+                            let ivf = IVFIndex::<FlatIndex, TurboQuantizer>::try_new_with_readers(
                                 object_store.clone(),
                                 index_dir,
                                 uuid.to_owned(),

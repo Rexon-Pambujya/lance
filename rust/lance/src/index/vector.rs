@@ -24,6 +24,8 @@ pub mod utils;
 
 #[cfg(test)]
 mod fixture_test;
+#[cfg(test)]
+mod turboquant_tests;
 
 use self::{ivf::*, pq::PQIndex};
 use arrow_array::Array;
@@ -51,6 +53,7 @@ pub use partition_artifact::PartitionArtifactBuilder;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::quantizer::QuantizationType;
+use lance_index::vector::turboquant::{TurboQuantBuildParams, TurboQuantizer};
 use lance_index::vector::v3::shuffler::{Shuffler, create_owned_ivf_shuffler};
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::vector::{
@@ -284,6 +287,7 @@ pub enum StageParams {
     PQ(PQBuildParams),
     SQ(SQBuildParams),
     RQ(RQBuildParams),
+    TurboQuant(TurboQuantBuildParams),
 }
 
 // The version of the index file.
@@ -440,6 +444,36 @@ impl VectorIndexParams {
         }
     }
 
+    /// Create an IVF index with packed TurboQuant inner-product codes.
+    ///
+    /// Use Float32 vectors with cosine or dot distance. The bit width in
+    /// [TurboQuantBuildParams] includes the residual correction bit.
+    ///
+    /// ```
+    /// use lance::index::vector::VectorIndexParams;
+    /// use lance_index::vector::{ivf::IvfBuildParams, turboquant::TurboQuantBuildParams};
+    /// use lance_linalg::distance::DistanceType;
+    ///
+    /// let params = VectorIndexParams::with_ivf_turboquant_params(
+    ///     DistanceType::Cosine,
+    ///     IvfBuildParams::new(16),
+    ///     TurboQuantBuildParams::default(),
+    /// );
+    /// ```
+    pub fn with_ivf_turboquant_params(
+        metric_type: MetricType,
+        ivf: IvfBuildParams,
+        turboquant: TurboQuantBuildParams,
+    ) -> Self {
+        Self {
+            stages: vec![StageParams::Ivf(ivf), StageParams::TurboQuant(turboquant)],
+            metric_type,
+            version: IndexFileVersion::V3,
+            skip_transpose: false,
+            runtime_hints: HashMap::new(),
+        }
+    }
+
     pub fn with_ivf_sq_params(
         metric_type: MetricType,
         ivf: IvfBuildParams,
@@ -551,6 +585,14 @@ impl VectorIndexParams {
     }
 
     pub(super) fn validate_quantizer_params(&self) -> Result<()> {
+        if let Some(StageParams::TurboQuant(quantizer)) = self.stages.last() {
+            if !matches!(self.version, IndexFileVersion::V3) {
+                return Err(Error::not_supported(
+                    "IVF_TURBOQUANT requires the current index format",
+                ));
+            }
+            quantizer.validate(self.metric_type)?;
+        }
         let index_type = self.index_type();
         if let Some(StageParams::Ivf(ivf)) = self.stages.first()
             && ivf.precomputed_partition_artifact_uri.is_some()
@@ -598,6 +640,7 @@ impl VectorIndexParams {
             (2, _, Some(StageParams::PQ(_))) => IndexType::IvfPq,
             (2, _, Some(StageParams::SQ(_))) => IndexType::IvfSq,
             (2, _, Some(StageParams::RQ(_))) => IndexType::IvfRq,
+            (2, _, Some(StageParams::TurboQuant(_))) => IndexType::IvfTurboQuant,
             (2, _, Some(StageParams::Hnsw(_))) => IndexType::IvfHnswFlat,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::PQ(_))) => IndexType::IvfHnswPq,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::SQ(_))) => IndexType::IvfHnswSq,
@@ -884,6 +927,23 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+    if let Some(StageParams::TurboQuant(quantizer)) = stages.last() {
+        let DataType::FixedSizeList(_, dimension) = &vector_type else {
+            return Err(Error::invalid_input(
+                "IVF_TURBOQUANT requires a Float32 vector column",
+            ));
+        };
+        if element_type != DataType::Float32 {
+            return Err(Error::invalid_input(
+                "IVF_TURBOQUANT requires a Float32 vector column",
+            ));
+        }
+        TurboQuantizer::validate_options(
+            *dimension as usize,
+            quantizer.num_bits,
+            params.metric_type,
+        )?;
+    }
     if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(format!(
             "{mode}: multivector type supports only cosine distance"
@@ -1765,6 +1825,47 @@ async fn build_vector_index_impl(
             .await?;
             Ok(summary)
         }
+        IndexType::IvfTurboQuant => {
+            let StageParams::TurboQuant(turboquant_params) = &stages[1] else {
+                return Err(Error::index(format!(
+                    "Build Vector Index: invalid stages: {:?}",
+                    stages
+                )));
+            };
+
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, TurboQuantizer> {
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(turboquant_params),
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
+            .await?;
+            Ok(summary)
+        }
         IndexType::IvfRq => {
             let StageParams::RQ(rq_params) = &stages[1] else {
                 return Err(Error::index(format!(
@@ -2233,6 +2334,34 @@ pub(crate) async fn build_vector_index_incremental(
             .await?;
             return Ok(summary);
         }
+        // IVF_TURBOQUANT
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => {
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, TurboQuantizer> {
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
+            .await?;
+            return Ok(summary);
+        }
         // IVF_RQ
         (SubIndexType::Flat, QuantizationType::Rabit) => {
             let summary = build_ivf_index(
@@ -2379,6 +2508,9 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                     .await?;
                     return Ok(summary);
+                }
+                QuantizationType::TurboQuant => {
+                    return Err(Error::not_supported("IVF_TURBOQUANT does not support HNSW"));
                 }
                 QuantizationType::Rabit => {
                     let summary = build_ivf_index(
@@ -2801,6 +2933,16 @@ pub async fn initialize_vector_index(
             let sq_params = derive_sq_params(&sq_quantizer);
             VectorIndexParams::with_ivf_sq_params(metric_type, ivf_params, sq_params)
         }
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => {
+            let quantizer: TurboQuantizer = quantizer.try_into()?;
+            VectorIndexParams::with_ivf_turboquant_params(
+                metric_type,
+                ivf_params,
+                TurboQuantBuildParams {
+                    num_bits: quantizer.num_bits(),
+                },
+            )
+        }
         (SubIndexType::Flat, QuantizationType::Rabit) => {
             let rabit_quantizer: RabitQuantizer = quantizer.try_into()?;
             let rabit_params = derive_rabit_params(&rabit_quantizer);
@@ -2831,6 +2973,9 @@ pub async fn initialize_vector_index(
                         hnsw_params,
                         sq_params,
                     )
+                }
+                QuantizationType::TurboQuant => {
+                    return Err(Error::not_supported("IVF_TURBOQUANT does not support HNSW"));
                 }
                 QuantizationType::Rabit => {
                     let rabit_quantizer: RabitQuantizer = quantizer.try_into()?;
@@ -3019,6 +3164,7 @@ fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
         }
         (SubIndexType::Flat, QuantizationType::Product) => IndexType::IvfPq,
         (SubIndexType::Flat, QuantizationType::Scalar) => IndexType::IvfSq,
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => IndexType::IvfTurboQuant,
         (SubIndexType::Flat, QuantizationType::Rabit) => IndexType::IvfRq,
         (SubIndexType::Hnsw, QuantizationType::Flat | QuantizationType::FlatBin) => {
             IndexType::IvfHnswFlat
@@ -3026,6 +3172,7 @@ fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
         (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
         (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
         (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+        (SubIndexType::Hnsw, QuantizationType::TurboQuant) => IndexType::Vector,
     }
 }
 
@@ -3057,6 +3204,9 @@ pub(crate) fn fresh_vector_segment_params(
     let metric_type = index.metric_type();
     let quantizer = index.quantizer();
     Ok(match index.sub_index_type() {
+        (SubIndexType::Hnsw, QuantizationType::TurboQuant) => {
+            return Err(Error::not_supported("IVF_TURBOQUANT does not support HNSW"));
+        }
         (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
             VectorIndexParams::with_ivf_flat_params(metric_type, ivf_params)
         }
@@ -3072,6 +3222,16 @@ pub(crate) fn fresh_vector_segment_params(
                 metric_type,
                 ivf_params,
                 derive_sq_params(&quantizer),
+            )
+        }
+        (SubIndexType::Flat, QuantizationType::TurboQuant) => {
+            let quantizer: TurboQuantizer = quantizer.try_into()?;
+            VectorIndexParams::with_ivf_turboquant_params(
+                metric_type,
+                ivf_params,
+                TurboQuantBuildParams {
+                    num_bits: quantizer.num_bits(),
+                },
             )
         }
         (SubIndexType::Flat, QuantizationType::Rabit) => {

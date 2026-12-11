@@ -76,6 +76,7 @@ use lance_index::vector::storage::{
     origin_latency_setting, resident_columns_setting, resident_lifetime_setting,
     resident_store_fits, shares_resident_store,
 };
+use lance_index::vector::turboquant::TurboQuantizer;
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, Index, IndexType, pb,
@@ -1458,6 +1459,15 @@ impl CacheCodecImpl for IvfStateEntryBox {
                 sub_index_type,
                 quantization_type,
             ),
+            QuantizationType::TurboQuant => make_entry::<TurboQuantizer>(
+                header,
+                ivf,
+                aux_ivf,
+                extra_bytes,
+                distance_type,
+                sub_index_type,
+                quantization_type,
+            ),
             QuantizationType::Rabit => make_entry::<RabitQuantizer>(
                 header,
                 ivf,
@@ -1742,6 +1752,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> CacheKey for IVFPartit
             QuantizationType::Product => 2,
             QuantizationType::Scalar => 3,
             QuantizationType::Rabit => 4,
+            QuantizationType::TurboQuant => 5,
         });
         builder.write_u64(self.partition_id as u64);
     }
@@ -3499,12 +3510,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             | (SubIndexType::Flat, QuantizationType::FlatBin) => IndexType::IvfFlat,
             (SubIndexType::Flat, QuantizationType::Product) => IndexType::IvfPq,
             (SubIndexType::Flat, QuantizationType::Scalar) => IndexType::IvfSq,
+            (SubIndexType::Flat, QuantizationType::TurboQuant) => IndexType::IvfTurboQuant,
             (SubIndexType::Flat, QuantizationType::Rabit) => IndexType::IvfRq,
             (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Flat)
             | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
             (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+            (SubIndexType::Hnsw, QuantizationType::TurboQuant) => IndexType::Vector,
         }
     }
 
@@ -3624,6 +3637,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn find_partitions(&self, query: &Query) -> Result<(UInt32Array, Float32Array)> {
+        if let Some(Quantizer::TurboQuant(quantizer)) = self.storage.retained_quantizer() {
+            quantizer.validate_query(query.key.as_ref())?;
+        }
         let dt = if self.distance_type == DistanceType::Cosine {
             DistanceType::L2
         } else {

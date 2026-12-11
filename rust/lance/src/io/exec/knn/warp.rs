@@ -908,6 +908,9 @@ fn cosine_similarity_conversion(index: &dyn VectorIndex, uuid: Uuid) -> Result<f
         QuantizationType::Product | QuantizationType::Scalar | QuantizationType::Rabit => {
             Ok(|distance| 1.0 - distance / 2.0)
         }
+        QuantizationType::TurboQuant => Err(Error::not_supported(format!(
+            "WARP search does not support IVF_TURBOQUANT segment {uuid}"
+        ))),
         QuantizationType::FlatBin => Err(Error::not_supported(format!(
             "WARP search does not support the binary FLAT quantization of segment {uuid}"
         ))),

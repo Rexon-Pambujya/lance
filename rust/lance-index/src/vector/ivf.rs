@@ -26,6 +26,7 @@ use super::residual::ResidualTransform;
 use super::sq::ScalarQuantizer;
 use super::sq::transform::SQTransformer;
 use super::transform::KeepFiniteVectors;
+use super::turboquant::TurboQuantTransform;
 use super::{PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
 use super::{quantizer::Quantizer, residual::compute_residual};
 
@@ -108,6 +109,17 @@ pub fn new_ivf_transformer_with_pre_transform(
             sq,
             range,
         )),
+        Quantizer::TurboQuant(quantizer) => {
+            let mut transformer =
+                IvfTransformer::new_flat(centroids, metric_type, vector_column, range);
+            // Replace raw vector storage after the shared partitioning steps.
+            transformer.transforms.pop();
+            transformer.transforms.push(Arc::new(TurboQuantTransform {
+                quantizer,
+                input_column: vector_column.to_owned(),
+            }));
+            Ok(transformer)
+        }
         Quantizer::Rabit(rq) => IvfTransformer::with_rq(
             centroids,
             metric_type,
