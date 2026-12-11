@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_buffer::ScalarBuffer;
+use arrow::buffer::ScalarBuffer;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_linalg::distance::dot::dot_f32;
