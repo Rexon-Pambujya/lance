@@ -109,17 +109,16 @@ pub fn new_ivf_transformer_with_pre_transform(
             sq,
             range,
         )),
-        Quantizer::TurboQuant(quantizer) => {
-            let mut transformer =
-                IvfTransformer::new_flat(centroids, metric_type, vector_column, range);
-            // Replace raw vector storage after the shared partitioning steps.
-            transformer.transforms.pop();
-            transformer.transforms.push(Arc::new(TurboQuantTransform {
+        Quantizer::TurboQuant(quantizer) => Ok(IvfTransformer::with_flat_storage(
+            centroids,
+            metric_type,
+            vector_column,
+            range,
+            Arc::new(TurboQuantTransform {
                 quantizer,
                 input_column: vector_column.to_owned(),
-            }));
-            Ok(transformer)
-        }
+            }),
+        )),
         Quantizer::Rabit(rq) => IvfTransformer::with_rq(
             centroids,
             metric_type,
@@ -194,6 +193,22 @@ impl IvfTransformer {
         vector_column: &str,
         range: Option<Range<u32>>,
     ) -> Self {
+        Self::with_flat_storage(
+            centroids,
+            distance_type,
+            vector_column,
+            range,
+            Arc::new(FlatTransformer::new(vector_column)),
+        )
+    }
+
+    fn with_flat_storage(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        range: Option<Range<u32>>,
+        storage_transform: Arc<dyn Transformer>,
+    ) -> Self {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
 
@@ -221,7 +236,7 @@ impl IvfTransformer {
             )));
         }
 
-        transforms.push(Arc::new(FlatTransformer::new(vector_column)));
+        transforms.push(storage_transform);
 
         // Keep the converted metric, like the sibling constructors: the chain
         // above normalized for cosine and assigns with L2, so the transformer's
